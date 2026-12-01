@@ -1,0 +1,9 @@
+metric,average
+audio_count,6
+average_duration_seconds,103.813333
+average_rms_reduction_db,0.303856
+average_rnnoise_seconds,1.825070
+average_whisper_without_seconds,18.028836
+average_whisper_with_seconds,18.058223
+average_pipeline_without_seconds,18.337787
+average_pipeline_with_seconds,21.114760
