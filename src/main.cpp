@@ -1,129 +1,378 @@
 
-#include "audio_processor.hpp"
+#include "audio_buffer_queue.hpp"
+#include "audio_capture.hpp"
+#include "audio_resampler.hpp"
+#include "audio_segmenter.hpp"
 #include "noise_reducer.hpp"
 #include "speech_recognizer.hpp"
+#include "voice_activity_detector.hpp"
 
-#include <chrono>
+#include <sndfile.h>
+
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <exception>
-#include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
-using Clock = std::chrono::steady_clock;
+using AudioSegment = std::vector<float>;
 
-double elapsedSeconds(Clock::time_point start, Clock::time_point end) {
-  return std::chrono::duration<double>(end - start).count();
-}
+// Fila de segmentos entre processamento e transcricao.
+class AudioSegmentQueue {
+public:
+  AudioSegmentQueue() = default;
 
-int main(int argc, char *argv[]) {
-  if (argc != 3) {
-    std::cerr << "Uso: ./audio-recognition <arquivo.wav> <opcao>\n"
-              << "Opcoes:\n"
-              << "  --denoise     Aplica reducao de ruido com RNNoise\n"
-              << "  --no-denoise  Utiliza o audio original\n";
-    return 1;
+  AudioSegmentQueue(const AudioSegmentQueue &) = delete;
+  AudioSegmentQueue &operator=(const AudioSegmentQueue &) = delete;
+
+  bool push(AudioSegment segment) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+
+      if (closed_) {
+        ++rejectedSegments_;
+        return false;
+      }
+
+      segments_.push_back(std::move(segment));
+
+      peakSize_ = std::max(peakSize_, segments_.size());
+    }
+
+    condition_.notify_one();
+    return true;
   }
 
-  const std::string audioPath = argv[1];
-  const std::string option = argv[2];
+  bool pop(AudioSegment &segment) {
+    std::unique_lock<std::mutex> lock(mutex_);
 
-  bool useDenoising;
+    condition_.wait(lock, [this] { return closed_ || !segments_.empty(); });
 
-  if (option == "--denoise") {
-    useDenoising = true;
-  } else if (option == "--no-denoise") {
-    useDenoising = false;
-  } else {
-    std::cerr << "Opcao invalida: " << option << '\n';
+    if (segments_.empty()) {
+      return false;
+    }
+
+    segment = std::move(segments_.front());
+    segments_.pop_front();
+
+    return true;
+  }
+
+  void close() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+    }
+
+    condition_.notify_all();
+  }
+
+  std::size_t peakSize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return peakSize_;
+  }
+
+  std::size_t rejectedSegments() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return rejectedSegments_;
+  }
+
+private:
+  std::deque<AudioSegment> segments_;
+
+  mutable std::mutex mutex_;
+  std::condition_variable condition_;
+
+  bool closed_ = false;
+
+  std::size_t peakSize_ = 0;
+  std::size_t rejectedSegments_ = 0;
+};
+
+int main() {
+  SF_INFO fileInfo{};
+
+  fileInfo.samplerate = AudioResampler::OUTPUT_SAMPLE_RATE;
+  fileInfo.channels = 1;
+  fileInfo.format = SF_FORMAT_WAV | SF_FORMAT_PCM_16;
+
+  SNDFILE *output = sf_open("capture-16k.wav", SFM_WRITE, &fileInfo);
+
+  if (output == nullptr) {
+    std::cerr << "Erro ao criar WAV: " << sf_strerror(nullptr) << '\n';
     return 1;
   }
 
   try {
-    std::cout << "====================================\n";
-    std::cout << "      AUDIO RECOGNITION TEST\n";
-    std::cout << "====================================\n";
+    // ==================================================
+    // INICIALIZACAO
+    // ==================================================
 
-    std::cout << "Arquivo: " << audioPath << '\n';
-    std::cout << "Modo: " << (useDenoising ? "RNNoise + Whisper" : "Whisper")
-              << "\n\n";
+    AudioBufferQueue audioQueue(100);
+    AudioSegmentQueue transcriptionQueue;
 
-    // 1. Inicializa os componentes
-    AudioProcessor audioProcessor;
+    NoiseReducer noiseReducer;
+    AudioResampler resampler;
+
+    VoiceActivityDetector vad("libs/silero-vad/models/silero_vad.onnx");
+
+    AudioSegmenter segmenter;
 
     SpeechRecognizer recognizer("libs/whisper.cpp/models/ggml-small.bin");
 
-    // 2. Carrega o audio e converte para mono
-    auto loadStart = Clock::now();
+    // Metricas.
+    std::size_t processedBlocks = 0;
+    std::size_t totalSamples = 0;
+    std::size_t vadInferences = 0;
+    std::size_t transcriptions = 0;
 
-    AudioData audio = audioProcessor.loadMono(audioPath);
+    double sumSquares = 0.0;
+    double probabilitySum = 0.0;
 
-    auto loadEnd = Clock::now();
+    std::exception_ptr processingException;
+    std::exception_ptr transcriptionException;
 
-    std::cout << "Audio carregado: " << audio.sample_rate << " Hz\n";
+    // ==================================================
+    // THREAD 3: TRANSCRICAO
+    // ==================================================
 
-    // 3. Processa o audio conforme o modo selecionado
-    auto processingStart = Clock::now();
+    std::thread transcriptionThread([&] {
+      try {
+        AudioSegment segment;
 
-    AudioData audio16k = [&]() {
-      if (useDenoising) {
-        // RNNoise exige audio mono em 48 kHz
-        AudioData audio48k = audioProcessor.resample(audio, 48000);
+        while (transcriptionQueue.pop(segment)) {
+          std::cout << "\n========== FALA DETECTADA ==========\n";
 
-        NoiseReducer noiseReducer;
+          std::string transcription = recognizer.transcribe(segment);
 
-        std::vector<float> denoisedSamples =
-            noiseReducer.process(audio48k.samples);
+          std::cout << "Transcricao: " << transcription << '\n';
 
-        AudioData denoisedAudio{denoisedSamples, 48000};
+          ++transcriptions;
+        }
 
-        // Whisper exige audio mono em 16 kHz
-        return audioProcessor.resample(denoisedAudio, 16000);
+      } catch (...) {
+        transcriptionException = std::current_exception();
+
+        transcriptionQueue.close();
+      }
+    });
+
+    // ==================================================
+    // THREAD 2: PROCESSAMENTO
+    // ==================================================
+
+    std::thread processingThread([&] {
+      try {
+        AudioBufferQueue::AudioBlock block;
+
+        while (audioQueue.pop(block)) {
+          std::vector<float> original(block.begin(), block.end());
+
+          // 1. Reducao de ruido em 48 kHz.
+          std::vector<float> denoised = noiseReducer.process(original);
+
+          // 2. Reamostragem para 16 kHz.
+          std::vector<float> resampled = resampler.process(denoised);
+
+          // 3. Deteccao de fala.
+          std::vector<float> probabilities =
+              vad.processAudio(resampled.data(), resampled.size());
+
+          for (float probability : probabilities) {
+            probabilitySum += probability;
+            ++vadInferences;
+          }
+
+          // 4. Segmentacao.
+          std::vector<std::vector<float>> segments = segmenter.processAudio(
+              resampled.data(), resampled.size(), probabilities);
+
+          // 5. Envia os segmentos para o Whisper.
+          for (auto &segment : segments) {
+            transcriptionQueue.push(std::move(segment));
+          }
+
+          // 6. Grava o audio processado.
+          if (!resampled.empty()) {
+            const sf_count_t written =
+                sf_writef_float(output, resampled.data(),
+                                static_cast<sf_count_t>(resampled.size()));
+
+            if (written != static_cast<sf_count_t>(resampled.size())) {
+              throw std::runtime_error("Falha ao escrever audio reamostrado.");
+            }
+
+            for (float sample : resampled) {
+              sumSquares += static_cast<double>(sample) * sample;
+            }
+
+            totalSamples += resampled.size();
+          }
+
+          ++processedBlocks;
+        }
+
+        // 7. Finaliza o resampler.
+        std::vector<float> remaining = resampler.flush();
+
+        if (!remaining.empty()) {
+          const sf_count_t written =
+              sf_writef_float(output, remaining.data(),
+                              static_cast<sf_count_t>(remaining.size()));
+
+          if (written != static_cast<sf_count_t>(remaining.size())) {
+            throw std::runtime_error("Falha ao escrever amostras finais.");
+          }
+
+          // Processa as amostras restantes no VAD.
+          std::vector<float> probabilities =
+              vad.processAudio(remaining.data(), remaining.size());
+
+          for (float probability : probabilities) {
+            probabilitySum += probability;
+            ++vadInferences;
+          }
+
+          // Processa os ultimos segmentos completos.
+          std::vector<std::vector<float>> segments = segmenter.processAudio(
+              remaining.data(), remaining.size(), probabilities);
+
+          for (auto &segment : segments) {
+            transcriptionQueue.push(std::move(segment));
+          }
+
+          for (float sample : remaining) {
+            sumSquares += static_cast<double>(sample) * sample;
+          }
+
+          totalSamples += remaining.size();
+        }
+
+        // 8. Finaliza eventual segmento ainda aberto.
+        AudioSegment finalSegment = segmenter.finish();
+
+        if (!finalSegment.empty()) {
+          transcriptionQueue.push(std::move(finalSegment));
+        }
+
+      } catch (...) {
+        processingException = std::current_exception();
       }
 
-      // Sem RNNoise: reamostra diretamente para 16 kHz
-      return audioProcessor.resample(audio, 16000);
-    }();
+      // Permite que o Whisper consuma os segmentos
+      // restantes antes de encerrar.
+      transcriptionQueue.close();
+    });
 
-    auto processingEnd = Clock::now();
+    // ==================================================
+    // THREAD 1: CAPTURA
+    // ==================================================
 
-    // 4. Realiza a transcricao
-    auto transcriptionStart = Clock::now();
+    AudioCapture capture(
+        [&audioQueue](const float *samples, std::size_t frameCount) {
+          audioQueue.push(samples, frameCount);
+        });
 
-    std::string transcription = recognizer.transcribe(audio16k.samples);
+    std::cout << "\n========================================\n"
+              << "         AUDIO RECOGNITION\n"
+              << "========================================\n";
 
-    auto transcriptionEnd = Clock::now();
+    std::cout << "Pipeline: RNNoise + Resampler + VAD + Whisper\n";
 
-    // 5. Exibe os resultados
-    std::cout << "\n====================================\n";
-    std::cout << "TRANSCRICAO\n";
-    std::cout << "====================================\n";
-    std::cout << transcription << '\n';
+    std::cout << "Iniciando captura de audio...\n";
 
-    // 6. Exibe os tempos de execucao
-    double loadTime = elapsedSeconds(loadStart, loadEnd);
-    double processingTime = elapsedSeconds(processingStart, processingEnd);
-    double transcriptionTime =
-        elapsedSeconds(transcriptionStart, transcriptionEnd);
+    try {
+      capture.start();
+    } catch (...) {
+      audioQueue.close();
 
-    double totalTime = loadTime + processingTime + transcriptionTime;
+      processingThread.join();
+      transcriptionThread.join();
 
-    std::cout << "\n====================================\n";
-    std::cout << "TEMPOS DE EXECUCAO\n";
-    std::cout << "====================================\n";
+      throw;
+    }
 
-    std::cout << std::fixed << std::setprecision(3);
+    std::cout << "Microfone ativo! Fale alguma coisa.\n";
+    std::cout << "Pressione ENTER para encerrar.\n";
 
-    std::cout << "Carregamento:       " << loadTime << " s\n";
-    std::cout << "Pre-processamento:  " << processingTime << " s\n";
-    std::cout << "Transcricao:        " << transcriptionTime << " s\n";
-    std::cout << "Tempo total:        " << totalTime << " s\n";
+    std::cin.get();
 
-    std::cout << "====================================\n";
+    // ==================================================
+    // ENCERRAMENTO
+    // ==================================================
 
-  } catch (const std::exception &e) {
-    std::cerr << "Erro: " << e.what() << '\n';
+    capture.stop();
+
+    // A thread de processamento consumira os blocos restantes.
+    audioQueue.close();
+
+    processingThread.join();
+    transcriptionThread.join();
+
+    // Propaga erros das threads.
+    if (processingException) {
+      std::rethrow_exception(processingException);
+    }
+
+    if (transcriptionException) {
+      std::rethrow_exception(transcriptionException);
+    }
+
+    // ==================================================
+    // RESULTADOS
+    // ==================================================
+
+    const double rms =
+        totalSamples > 0 ? std::sqrt(sumSquares / totalSamples) : 0.0;
+
+    const double averageProbability =
+        vadInferences > 0 ? probabilitySum / vadInferences : 0.0;
+
+    std::cout << "\n========== RESULTADO ==========\n";
+
+    std::cout << "Blocos processados: " << processedBlocks << '\n';
+
+    std::cout << "Amostras em 16 kHz: " << totalSamples << '\n';
+
+    std::cout << "Tempo de audio: "
+              << static_cast<double>(totalSamples) /
+                     AudioResampler::OUTPUT_SAMPLE_RATE
+              << " segundos\n";
+
+    std::cout << "RMS: " << rms << '\n';
+
+    std::cout << "Inferencias VAD: " << vadInferences << '\n';
+
+    std::cout << "Probabilidade media de fala: " << averageProbability << '\n';
+
+    std::cout << "Transcricoes realizadas: " << transcriptions << '\n';
+
+    std::cout << "Blocos descartados na captura: " << audioQueue.droppedCount()
+              << '\n';
+
+    std::cout << "Pico de segmentos aguardando transcricao: "
+              << transcriptionQueue.peakSize() << '\n';
+
+    std::cout << "Segmentos rejeitados: "
+              << transcriptionQueue.rejectedSegments() << '\n';
+
+  } catch (const std::exception &error) {
+    sf_close(output);
+
+    std::cerr << "Erro: " << error.what() << '\n';
     return 1;
   }
+
+  sf_close(output);
+
+  std::cout << "Audio salvo em capture-16k.wav\n";
 
   return 0;
 }

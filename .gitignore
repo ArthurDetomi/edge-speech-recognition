@@ -1,46 +1,30 @@
-
-# CMake
-build/
+# Build
+/build/
 cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-compile_commands.json
 Makefile
+compile_commands.json
+
+# Clangd
+.cache/
 
 # Compiled files
 *.o
 *.a
 *.so
 *.so.*
-*.out
 
-# Whisper.cpp models
-libs/whisper.cpp/models/*.bin
+# Audio generated during execution
+/capture.wav
+/capture-16k.wav
 
-# RNNoise build artifacts
-libs/rnnoise/.libs/
-libs/rnnoise/.deps/
-libs/rnnoise/autom4te.cache/
-libs/rnnoise/config.log
-libs/rnnoise/config.status
-libs/rnnoise/libtool
+# Downloaded dependencies and models
+/libs/onnxruntime/
+/libs/silero-vad/models/*.onnx
+/libs/whisper.cpp/models/*.bin
 
-# Original test audio dataset
-/audios/
-
-# Generated audio files
-tests/results/denoised/
-*.wav
-
-# Generated transcription files
-tests/results/transcriptions/
-
-# IDEs and editors
-.vscode/
+# IDE
 .idea/
-*.swp
-*.swo
-
-# OS
-.DS_Store
+.vscode/

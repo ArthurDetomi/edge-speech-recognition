@@ -1,0 +1,8 @@
+Arquivo: "segment_6.wav"
+Duracao: 22.88 segundos
+
+===== WHISPER SEM RNNOISE =====
+ Etiqueta e horário estão no registro. Então, revea a tara antes da segunda pesagem. Tô olhando. O caminhão tá torto um pouco. Pede pra alinhar e descer devagar. Pronto. Agora ficou centralizado. Fechou. Confere o peso de novo. Agora bateu. Diferência foi só na posição. Registra correção e libera o motorista. Beleza. Ticket saiu, portão já tá abrindo.
+
+===== RNNOISE + WHISPER =====
+ Etiqueta e horário estão no registro. Então, revea a tara antes da segunda pesagem. Tô olhando. O caminhão tá torto um pouco. Pede pra alinhar e descer devagar. Pronto. Agora ficou centralizado. Fechou. Confere o peso de novo. Agora bateu. Diferece foi só na posição. Registra correção e libera o motorista. Beleza. Ticket saiu. Portão já tá abrindo.
